@@ -19,7 +19,9 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA dw_etl, molap GRANT SELECT ON TABLES TO finqu
 -- Hardening (Module 1.2): statement timeout and connection cap at the role level.
 -- SQLAlchemy has no statement timeout of its own, so this is the only backstop
 -- against a slow public query holding a connection open indefinitely.
-ALTER ROLE finquery_readonly SET statement_timeout = '15s';
+-- 60s, not 15s: an ordinary "top 10 customers by spend in one year" query
+-- measured 28.5s on the deployed B1ms server (2 GiB RAM, 13.5M fact rows).
+ALTER ROLE finquery_readonly SET statement_timeout = '60s';
 ALTER ROLE finquery_readonly CONNECTION LIMIT 5;
 
 -- ---------------------------------------------------------------------------
