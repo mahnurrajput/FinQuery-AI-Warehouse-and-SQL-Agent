@@ -1,299 +1,354 @@
-# FinQuery — Financial Analytics Platform
-
 <div align="center">
 
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791?style=flat-square&logo=postgresql)](https://www.postgresql.org/)
-[![LangChain](https://img.shields.io/badge/LangChain-LangGraph-1C3C3C?style=flat-square&logo=chainlink)](https://www.langchain.com/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-Dashboard-FF4B4B?style=flat-square&logo=streamlit)](https://streamlit.io/)
-[![LangSmith](https://img.shields.io/badge/LangSmith-Observability-FF6B35?style=flat-square)](https://smith.langchain.com/)
-[![Docker](https://img.shields.io/badge/Docker-Containerized-2496ED?style=flat-square&logo=docker)](https://www.docker.com/)
+# FinQuery
 
-**Production-style data warehouse + live analytics dashboard + validated NL-to-SQL agent**
+### Ask a 13.5-million-row financial data warehouse anything — in plain English.
 
-[Architecture](#architecture) • [Data Warehouse](#data-warehouse) • [Application Layer](#application-layer) • [Tech Stack](#tech-stack) • [Project Phases](#project-phases) • [Setup](#setup)
+**A production-style PostgreSQL warehouse, a live KPI dashboard, and a self-correcting SQL agent that validates every query before it touches the database.**
+
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL_18-Azure_Flexible_Server-336791?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-Agent_Graph-1C3C3C?style=for-the-badge&logo=chainlink&logoColor=white)](https://www.langchain.com/langgraph)
+[![LangSmith](https://img.shields.io/badge/LangSmith-Tracing_&_Eval-FF6B35?style=for-the-badge)](https://smith.langchain.com/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-Live_Dashboard-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://streamlit.io/)
+
+**`13.5M` transactions · `10` years · `8` dimensions · `5` precomputed cubes · `0` write permissions**
 
 </div>
 
 ---
 
-## Overview
+## What this is
 
-FinQuery is a full-stack financial analytics platform built on a PostgreSQL data warehouse. It combines a **live KPI dashboard** backed by precomputed MOLAP tables with a **natural language SQL agent** that answers questions about the warehouse in plain English.
+Most "chat with your database" demos are a prompt and a prayer: an LLM writes SQL, the SQL runs, and nobody checks anything in between.
 
-The underlying dataset is the [CaixaBank Tech 2024 AI Hackathon](https://www.kaggle.com/) financial transactions dataset: about 40M transactions covering 2010–2019, with customer demographics, card data, merchant category codes, and fraud labels.
+**FinQuery is the version that takes the problem seriously.**
+
+Every generated query is parsed into a syntax tree and inspected before execution. Queries that write, touch forbidden schemas, reach for personal data, or omit a row limit are rejected outright — and the rejection is fed *back* to the model as context for a corrected attempt. The database role underneath has no write permission at all, so the validator is the first line of defence and not the only one.
+
+And because a query can run perfectly and still answer the *wrong question* — the failure mode that error-driven retry loops are structurally blind to — the agent graph puts a verifier between execution and the answer. *(Stage 2; see the build status below.)*
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 📊 Dashboard
+Five live KPI charts served straight from precomputed MOLAP cubes.
+
+**Zero LLM calls.** Fixed, pre-written SQL. Predictable latency, deterministic output, and never one bad model call away from breaking.
+
+</td>
+<td width="50%" valign="top">
+
+### 🤖 Ask AI
+A LangGraph agent that routes the question, explores the schema with real tools, writes SQL, validates it, runs it read-only, checks its own answer, and retries on failure.
+
+**Bounded, traced, and evaluated.**
+
+</td>
+</tr>
+</table>
 
 ---
 
 ## Architecture
 
-### Current Warehouse Flow
+```mermaid
+flowchart TD
+    U[Browser] --> UI[Streamlit]
+    UI --> DASH[Dashboard tab]
+    UI --> ASK[Ask AI tab]
+
+    DASH --> Q[queries.py — fixed SQL]
+    ASK --> AG[agent/graph.py — LangGraph]
+
+    Q --> PG[(Azure PostgreSQL 18<br/>dw_etl + molap<br/>read-only role)]
+    AG --> PG
+
+    AG -.every run traced.-> LS[LangSmith]
+
+    style DASH fill:#FF4B4B,color:#fff
+    style ASK fill:#1C3C3C,color:#fff
+    style PG fill:#336791,color:#fff
+    style LS fill:#FF6B35,color:#fff
+```
+
+Two deliberately separate paths. The dashboard never calls a model; the agent never serves a fixed KPI.
+
+### The agent graph
 
 ```mermaid
 flowchart TD
-    U[User / Analyst] --> Q[SQL Analysis / BI Queries]
-    U --> H[Helper Script]
-    H --> D[Source Data Files]
-    D --> S[Schema and ETL Scripts]
-    S --> W[(dw_etl Warehouse)]
-    W --> M[MOLAP Summary Tables]
-    W --> O[OLAP Queries]
-    W --> P[Performance and Indexing Scripts]
-    M --> R[Reporting and Analysis]
-    O --> R
-    P --> R
+    S([question]) --> ROUTER{router}
+
+    ROUTER -->|out of scope| REFUSE[refuse<br/>with a reason]
+    ROUTER -->|precomputed| GEN[generate SQL]
+    ROUTER -->|needs warehouse| EXP[explore schema<br/>list · describe · sample]
+
+    EXP --> GEN
+    GEN --> VAL{validate<br/>sqlglot AST}
+
+    GEN -->|cannot answer| REFUSE
+    GEN -->|providers exhausted| GIVEUP[explain failure]
+
+    VAL -->|rejected| RETRY{retry budget}
+    VAL -->|safe| EXEC{execute<br/>read-only · 15s cap}
+
+    EXEC -->|database error| RETRY
+    EXEC -->|rows| VER{verify<br/>do these answer it?}
+
+    VER -->|no| RETRY
+    VER -->|yes| FMT[format answer]
+
+    RETRY -->|budget remains| GEN
+    RETRY -->|exhausted| GIVEUP
+
+    FMT --> E([answer · SQL · chart])
+    REFUSE --> E
+    GIVEUP --> E
+
+    style VAL fill:#2d6a4f,color:#fff
+    style EXEC fill:#336791,color:#fff
+    style VER fill:#6a4c93,color:#fff
+    style RETRY fill:#b5651d,color:#fff
+    style REFUSE fill:#8b1e3f,color:#fff
+    style GIVEUP fill:#8b1e3f,color:#fff
 ```
 
-### Application Layer
+**Every node is load-bearing.** Remove the router and out-of-scope questions get confident hallucinations. Remove the explorer and column values must be hardcoded until they drift from the data. Remove the verifier and a query that runs but answers the wrong question is returned as correct.
 
-```mermaid
-flowchart TD
-    U[User in Browser] --> UI[Streamlit UI]
-    UI --> DASH[Dashboard Tab]
-    UI --> ASK[Ask AI Tab]
-    DASH --> QRY[queries.py + db.py]
-    QRY --> MOLAP[(MOLAP Tables)]
-    ASK --> GEN[SQL Generator — LangChain + model fallback]
-    GEN --> VAL[SQL Validator — sqlglot]
-    VAL --> EXEC[Query Executor — read-only role]
-    EXEC --> DB[(dw_etl Database)]
-    EXEC -->|query error| RETRY[LangGraph Retry Loop]
-    RETRY --> GEN
-    DB --> FMT[Answer Formatter]
-    FMT --> ASK
-    MOLAP --> CHARTS[Charts / Tables / KPI Cards]
-```
-
-The dashboard and the agent are **separate paths**. The dashboard reads precomputed MOLAP tables with plain SQL and never calls an LLM, so its latency is predictable. The agent path turns a question into SQL, checks it, runs it, and retries with the database error if it fails. A FastAPI layer between the UI and these paths is planned; until it is built, Streamlit calls the functions directly.
+Three failure classes share **one retry budget of two**. `CANNOT_ANSWER`, provider exhaustion, and out-of-scope are terminal — they never burn a retry.
 
 ---
 
-## Data Warehouse
+## Build status
 
-The warehouse follows a **Kimball star schema**. Data moves through three schemas:
-
-```
-staging → etl → dw_etl
-```
-
-### Schema
-
-| Table | Type | Description |
+| Stage | Scope | Status |
 |:---|:---|:---|
-| `fact_transactions` | Fact | Core transaction grain: amount, fraud label, chip usage, error type |
-| `dim_customer` | Dimension | Demographics, income, credit score |
-| `dim_card` | Dimension | Card brand, type, limits, expiry |
-| `dim_merchant` | Dimension | Merchant identity (chain/brand grain) |
-| `dim_location` | Dimension | City, state, zip — conformed, reusable |
-| `dim_date` | Dimension | Calendar day with year, quarter, month, day of week, weekend flag |
-| `dim_mcc` | Dimension | Merchant category codes and descriptions |
-| `dim_error` | Dimension | Transaction error labels (one or several per row) |
+| **Warehouse** | Star schema, ETL, MOLAP cubes, indexing, partitioning, read-only role, Azure deployment | ✅ **Complete** |
+| **Stage 0 — Foundation** | Repo cleanup, `statement_timeout`, MOLAP volume thresholds, transactional refresh script, pinned dependencies | ✅ **Complete** |
+| **Stage 1 — Minimal agent** | Executor, formatter, reduced graph, Ask AI tab rewrite, containerised deploy | ⏳ Next |
+| **Stage 2 — Full agent + eval** | Router, schema explorer, verifier, LangSmith tracing, three-way ablation | ⏳ Planned |
+| **Stage 4 — Presentation** | Final docs, graph render, evaluation write-up | ⏳ Planned |
 
-Every dimension has an unknown-member row with key `-1`, so facts with unmatched dimensions still load.
+### Component detail
 
-> **Note on `dim_merchant` vs `dim_location`:** An audit revealed that `merchant_id` is a brand/chain identifier, not a storefront identifier. 21.6% of merchant IDs span multiple cities, and one spans 2,579. Treating it as a location key silently corrupted all city and state aggregations. The fix was to introduce a separate `dim_location` dimension at the city-state-zip grain, keeping `dim_merchant` as a pure identity table. Full details are in [`WAREHOUSE_REDESIGN_NOTES.md`](SQL/docs/WAREHOUSE_REDESIGN_NOTES.md).
+| Component | File | Status |
+|:---|:---|:---|
+| Star schema · ETL · MOLAP · indexes · partitions | `SQL/01` – `SQL/04` | ✅ |
+| Read-only role (`finquery_readonly`) | `SQL/06_security/` | ✅ |
+| Config · engine · `run_query` · `health_check` | `app/config.py` `app/db.py` | ✅ |
+| Dashboard — 5 Plotly charts | `app/dashboard.py` `app/queries.py` | ✅ |
+| Schema context · rules · few-shot examples | `app/schema_context.py` | ✅ |
+| SQL generator (SQL / cannot-answer / error) | `app/sql_generator.py` | ✅ |
+| **SQL validator — sqlglot AST, 40 offline tests** | `app/sql_validator.py` | ✅ |
+| Multi-provider LLM failover + per-attempt logging | `app/llm_fallback.py` | ✅ |
+| Column denylist on the validator | — | ⏳ |
+| MOLAP refresh script | `scripts/refresh_molap.py` | ✅ |
+| Query executor · verifier · formatter · graph | `app/agent/` | ⏳ |
+| Router · schema-explorer tools | `app/agent/` | ⏳ |
+| LangSmith tracing · 30-question ablation | `scripts/run_eval.py` | ⏳ |
+| Docker · Container Apps · GitHub Actions | — | ⏳ |
 
-### MOLAP Summary Tables
+> **Ask AI tab** currently runs a placeholder chain that answers from the model's own knowledge and never touches the database. It is replaced wholesale in Stage 1.
 
-Five precomputed summary tables power the dashboard:
+---
 
-| Table | Aggregation |
+## The data warehouse
+
+A Kimball star schema loaded by a pure-SQL pipeline: `staging → etl → dw_etl`.
+
+| Table | Grain | Highlights |
+|:---|:---|:---|
+| `fact_transactions` | One transaction | ~13.5M rows · amount, fraud label, chip usage, error type |
+| `dim_date` | One calendar day | Year, quarter, month, weekday, weekend flag |
+| `dim_customer` | One customer | Demographics, income, credit score |
+| `dim_card` | One card | Brand, type, limit, expiry, dark-web flag |
+| `dim_merchant` | One merchant chain | Identity only — **deliberately not a location** |
+| `dim_location` | One city/state/zip | Conformed, reusable |
+| `dim_mcc` | One category code | Merchant category descriptions |
+| `dim_error` | One error label set | Supports multi-label values |
+
+Every dimension carries an unknown-member row at key `-1`, so facts with unmatched dimensions load rather than vanish.
+
+### 🔍 The bug that produced plausible wrong numbers
+
+> `merchant_id` **looks** like a storefront identifier. It isn't.
+
+An audit of the source data found that **21.6% of merchant IDs span multiple cities — and one spans 2,579.** It is a brand/chain key.
+
+The original model used `dim_merchant` as the location key. That silently collapsed every city- and state-level aggregation onto one arbitrary location per chain. Nothing errored. Nothing looked broken. The dashboards simply reported numbers that were wrong.
+
+**The fix:** a conformed `dim_location` dimension at city/state/zip grain, with `dim_merchant` reduced to a pure identity table, and both affected MOLAP cubes repointed.
+
+This is the class of bug that does not announce itself — it has to be looked for.
+
+### Performance engineering
+
+Measured with `EXPLAIN (ANALYZE, BUFFERS)` against the full dataset:
+
+| Optimisation | Query | Result |
+|:---|:---|:---|
+| **Partial index** on `fraud_label = TRUE` | Fraud transaction count | **5.5 ms** — index-only scan, zero heap fetches |
+| **Materialized view** + unique index | Monthly fraud summary for one state | **577 ms → 2.1 ms** |
+| **Range partitioning** by year (2010–2019 + DEFAULT) | Full-year aggregate | **481 ms → 281 ms** via partition pruning |
+| **B-tree indexes** on every foreign key | Dimension-filtered joins | Nested-loop and bitmap plans replace sequential scans |
+
+Partitioning was validated on a benchmark copy of the fact table — the measurement is the deliverable, so the duplicate table is dropped from the deployed database.
+
+### MOLAP cubes
+
+Five precomputed summary tables in the `molap` schema power the dashboard with no joins at read time:
+
+`molap_monthly_transactions` · `molap_top_customers` · `molap_fraud_by_state` · `molap_card_brand_performance` · `molap_transactions_by_city`
+
+---
+
+## Safety model
+
+Defence in depth, with the weakest assumption made explicit at every layer.
+
+| Layer | Control | |
+|:---|:---|:--|
+| **1 — Parser** | Every query parsed to a sqlglot AST. Single statement, SELECT-only, no DDL/DML/admin/locking nodes anywhere in the tree. | ✅ |
+| **2 — Allowlist** | Tables must be schema-qualified to `dw_etl` or `molap`. No catalog prefixes, no table functions. | ✅ |
+| **3 — Function blocklist** | File access, sleep, process control, sequences and settings functions rejected. | ✅ |
+| **4 — Column denylist** | Addresses, coordinates, income, debt and credit scores unreachable, and absent from the model's schema context. | ⏳ |
+| **5 — Row cap** | A `LIMIT` is enforced on every query and injected when missing. Maximum 1,000 rows. | ✅ |
+| **6 — Statement timeout** | 15-second cap at the database role level — SQLAlchemy has none of its own. | ✅ |
+| **7 — Database role** | `finquery_readonly` holds `SELECT` and nothing else. Writes fail at the database even if every layer above were bypassed. | ✅ |
+
+**Fail-closed by design:** a query that cannot be parsed or confirmed safe is rejected, never passed through. The validated SQL is *regenerated from the inspected syntax tree*, so the query that gets checked is provably the query that runs.
+
+Backed by **40 offline validator tests** that need no model calls and no database connection — fast enough to gate every push once CI lands in Stage 1.
+
+---
+
+## Evaluation *(Stage 2)*
+
+Thirty questions, three configurations, result-set comparison — not string matching against an expected query, because many correct formulations exist per question.
+
+| Version | Configuration |
 |:---|:---|
-| `molap_monthly_transactions` | Monthly volume, total amount, fraud count |
-| `molap_top_customers` | Top 10 customers by total spend |
-| `molap_fraud_by_state` | Fraud rate per state |
-| `molap_card_brand_performance` | Transactions and fraud rate by card brand |
-| `molap_transactions_by_city` | Average, min, max spend per city (top 10) |
+| **V1** | Single prompt → SQL → execute *(baseline)* |
+| **V2** | Full graph, verifier off |
+| **V3** | Full graph, verifier on |
 
-### Indexing & Partitioning
+Reported as **counts out of 30**, split into two distinct measures — *executable-query rate* (where retries help) and *answer accuracy* (where the verifier helps) — because they measure different things, plus three failure cases analysed in full.
 
-- **B-Tree indexes** on `date_key`, `customer_key`, `location_key`, `card_key`, `mcc_key` for range scans and join acceleration
-- **Partial index** on `fraud_label = TRUE`, compact and fast for fraud-only queries
-- **Materialized view** (`mv_monthly_fraud_summary`) with a unique index for concurrent refresh
-- **Range partitioning** by year (2010–2019 plus a DEFAULT partition) on a benchmark copy, to validate partition pruning
+The dataset deliberately includes 5 out-of-scope questions that **must** be refused, 4 engineered to break the first attempt, and 3 whose correct answer is genuinely empty.
+
+> Results land in `docs/EVALUATION.md` with public LangSmith trace links.
 
 ---
 
-## Application Layer
+## Tech stack
 
-### Dashboard (built)
-- Five Plotly charts read directly from the MOLAP tables through Streamlit
-- Monthly transaction trends, top customers, fraud by state, card brand breakdown, city-level spend
-- No LLM dependency. Queries are prewritten, fast, and deterministic
+| Layer | Technology |
+|:---|:---|
+| **Database** | PostgreSQL 18 · Azure Database for PostgreSQL Flexible Server |
+| **Modelling** | Kimball star schema, conformed dimensions, unknown-member handling |
+| **ETL** | Pure SQL (`staging → etl → dw_etl`) |
+| **OLAP** | MOLAP summary tables, materialized views, range partitioning, partial indexes |
+| **Orchestration** | LangGraph (agent graph) · LangChain (prompts, model calls) |
+| **LLM** | Google Gemini (primary) · Groq (fallback) — with automatic provider failover |
+| **Validation** | sqlglot AST inspection + read-only database role |
+| **Observability** | LangSmith — tracing, datasets, evaluators |
+| **UI** | Streamlit · Plotly |
+| **Deployment** | Docker · Azure Container Apps · GitHub Actions |
 
-### NL-to-SQL Agent (in progress)
+### Deliberately not included
 
-Built so far:
-- **Schema context:** the warehouse description, query rules, and few-shot examples the model is given. Verified against the real data.
-- **SQL generator:** turns a question into SQL, or returns a "cannot answer" reason for questions outside the data (for example, 2024 data, which does not exist). Returns an error result when every model fails.
-- **Model fallback:** Gemini is tried first, then Groq, then other Gemini models. Each attempt is logged with timing and token counts.
-- **SQL validator:** parses the query with `sqlglot` and accepts only a single SELECT (or WITH/UNION of SELECTs) against `dw_etl` and `molap`. It rejects writes, unqualified or foreign schemas, blocked functions, and out-of-range LIMITs, and adds a LIMIT when none is given.
+Stating what was evaluated and declined, with reasons:
 
-Planned:
-- **Query executor** on the read-only database role, with a statement timeout
-- **LangGraph retry loop**: on a database error, the failed query and error go back to the generator. Capped at two retries.
-- **LangSmith tracing** of every run: prompts, SQL, retries, latency, and token use
-- **Answer formatter**: turns result rows into a plain-English answer
-- **Evaluation** on 20–30 question/SQL pairs, measuring accuracy with and without self-correction, and comparing models
-
-LangGraph is used in one place only: the retry loop.
-
----
-
-## Tech Stack
-
-| Layer | Technology | Status |
-|:---|:---|:---|
-| **Database** | PostgreSQL 18 (Azure Database for PostgreSQL Flexible Server), star schema, Kimball dimensional modeling | ✅ Built |
-| **ETL** | Pure SQL pipeline (`staging → etl → dw_etl`) | ✅ Built |
-| **OLAP / MOLAP** | Precomputed summary tables, materialized view, range partitioning | ✅ Built |
-| **LLM providers** | Google Gemini (primary), Groq (fallback), via LangChain | 🔧 In progress |
-| **Agent orchestration** | LangChain (prompts, model calls), LangGraph (retry loop) | 🔧 In progress |
-| **Validation** | `sqlglot`-based SQL validator + read-only database role | ✅ Built |
-| **Dashboard** | Streamlit, Plotly, SQLAlchemy | ✅ Built |
-| **Backend API** | FastAPI | ⏳ Planned |
-| **Observability** | LangSmith (tracing, evaluation, cost tracking) | ⏳ Planned |
-| **Deployment** | Docker, cloud hosting, GitHub Actions | ⏳ Planned |
+| Excluded | Why |
+|:---|:---|
+| **Vector database / RAG** | The entire schema is 8 tables and ~60 columns — it fits in a prompt with room to spare. Retrieval over a corpus that small is decoration. |
+| **FastAPI / separate backend** | One UI, one consumer. An HTTP hop between two of your own modules adds a deploy surface and no capability. The agent package is framework-free, so an API remains a day's work. |
+| **Fine-tuning** | No training-data advantage. Prompting plus tools solves this problem. |
+| **Airflow / dbt / Spark** | Batch size doesn't justify an orchestrator; a scheduled container job covers refresh. |
 
 ---
 
-## Project Phases
-
-| Phase | Scope | Status |
-|:---|:---|:---|
-| **1 — Data Warehouse** | Star schema, ETL pipeline, MOLAP tables, indexing, partitioning, read-only role | ✅ Complete |
-| **2 — NL-to-SQL Agent** | Schema context ✅, SQL generator ✅, SQL validator ✅, query executor, LangGraph retry loop, LangSmith tracing, answer formatter | 🔧 In progress |
-| **3 — API and Ask AI Tab** | FastAPI endpoints for the dashboard and agent, Ask AI tab wired to the agent, MOLAP refresh script | ⏳ Planned |
-| **4 — Evaluation and Deployment** | 20–30 question evaluation set, before/after self-correction accuracy, Docker, cloud hosting, CI/CD | ⏳ Planned |
-| **5 — Documentation** | Final README and project write-up | ⏳ Planned |
-
----
-
-## Repository Structure
+## Repository
 
 ```text
 FinQuery/
 ├── SQL/
-│   ├── 01_schema/
-│   │   └── schema.sql                  # Star schema — 7 dimensions + fact table
-│   ├── 02_etl/
-│   │   └── etl.sql                     # Staging → cleaned → dimensional load
-│   ├── 03_molap/
-│   │   └── molap_tables.sql            # 5 precomputed KPI summary tables
-│   ├── 04_indexing_partitioning/
-│   │   └── indexing_partitioning.sql   # Indexes, materialized view, range partitions
-│   ├── 05_olap_queries/
-│   │   └── olap_queries.sql            # Analytics queries
-│   ├── 06_security/
-│   │   └── create_readonly_role.sql    # Read-only role (set a password before running)
-│   │
-│   ├── data_raw/                       # Local-only raw/source data — not pushed to GitHub
-│   ├── comparisons/                    # Local-only comparison files — not pushed to GitHub
-│   ├── backup/                         # Local-only database/file backups — not pushed to GitHub
-│   │
-│   └── docs/
-│       ├── schema_justification.sql    # Modeling decisions and rationale
-│       ├── WAREHOUSE_REDESIGN_NOTES.md # Local-only redesign notes — not pushed to GitHub
-│       └── schema_diagram.pdf          # ER diagram
+│   ├── 01_schema/          Star schema — 8 dimensions + fact
+│   ├── 02_etl/             staging → etl → dw_etl
+│   ├── 03_molap/           5 precomputed KPI cubes
+│   ├── 04_indexing_partioning/   Indexes, matview, range partitions
+│   ├── 05_olap_queries/    Analytics queries
+│   ├── 06_security/        Read-only role
+│   └── docs/               Schema diagram, modelling rationale
 │
 ├── app/
-│   ├── __init__.py                     # Makes app/ an importable package
-│   ├── config.py                       # Env var loader (database, Gemini and Groq keys)
-│   ├── db.py                           # SQLAlchemy engine, run_query, health_check
-│   ├── queries.py                      # Named MOLAP query functions
-│   ├── dashboard.py                    # Dashboard tab — 5 Plotly charts
-│   ├── ask_ai.py                       # Ask AI tab — still the old demo chain (replaced in Module 3.3)
-│   ├── llm_fallback.py                 # Multi-provider fallback (Gemini + Groq), per-attempt logging
-│   ├── schema_context.py               # Schema description, query rules, few-shot examples (Module 2.1)
-│   ├── sql_generator.py                # Question → SQL, cannot-answer and error results (Module 2.2)
-│   ├── sql_validator.py                # Parser-based safety checks, LIMIT enforcement (Module 2.3)
-│   └── app.py                          # Thin orchestration — sidebar + tab delegation
+│   ├── app.py              Thin orchestration — sidebar + tabs
+│   ├── config.py db.py     Env loading, engine, query execution
+│   ├── queries.py          Named MOLAP reads
+│   ├── dashboard.py        Dashboard tab — 5 Plotly charts
+│   ├── ask_ai.py           Ask AI tab
+│   ├── schema_context.py   Schema description + few-shot examples
+│   ├── llm_fallback.py     Multi-provider failover
+│   ├── sql_generator.py    Question → SQL
+│   ├── sql_validator.py    Parser-based safety checks
+│   └── agent/              LangGraph nodes  (Stage 1–2)
 │
-├── scripts/
-│   ├── check_connection.py             # One-off database connectivity check
-│   ├── test_sql_generator.py           # Runs sample questions through the generator (uses model calls)
-│   ├── test_sql_validator.py           # 40 offline validator tests (no model calls)
-│   └── refresh_molap.py                # MOLAP refresh script (planned)
-│
-├── main.py                             # Root entrypoint — avoids app/ name collision with Streamlit
-├── .env                                # NEVER committed — real secrets
-├── .env.example                        # Committed — template with empty values
-├── requirements.txt                    # Python dependencies (includes sqlglot, langchain-groq)
-├── .gitignore
-└── README.md
+├── scripts/                Connection check, validator tests, MOLAP refresh, eval
+├── tests/eval/             30-question evaluation dataset
+└── main.py                 Streamlit entrypoint
 ```
 
-### Local-only SQL folders/files
-
-The following are kept locally and excluded through `.gitignore`:
-
-* `SQL/data_raw/`
-* `SQL/comparisons/`
-* `SQL/backup/`
-* `SQL/docs/WAREHOUSE_REDESIGN_NOTES.md`
+Raw data, backups and comparison artifacts are kept local and excluded via `.gitignore`.
 
 ---
 
-## Setup
+## Running it
 
-### Prerequisites
-
-- PostgreSQL 18
-- Python 3.10+
-- Docker (for deployment, planned)
-
-### Run the Warehouse
+**Requires:** PostgreSQL 18 · Python 3.13
 
 ```bash
-git clone https://github.com/yourusername/finquery.git
-cd finquery
+# 1 — Load the warehouse, in order
+psql -f SQL/01_schema/schema.sql
+psql -f SQL/02_etl/etl.sql
+psql -f SQL/03_molap/molap_tables.sql
+psql -f SQL/04_indexing_partioning/indexing_partitioning.sql
 
-# Load in order — each file depends on the one before it
-psql -U postgres -f SQL/01_schema/schema.sql
-psql -U postgres -f SQL/02_etl/etl.sql
-psql -U postgres -f SQL/03_molap/molap_tables.sql
-psql -U postgres -f SQL/04_indexing_partitioning/indexing_partitioning.sql
+# 2 — Create the read-only role (set a password in the file first)
+psql -f SQL/06_security/create_readonly_role.sql
 
-# Optional: create the read-only role used by the application
-# (change the password inside the file first)
-psql -U postgres -f SQL/06_security/create_readonly_role.sql
-
-# Verify with OLAP queries
-psql -U postgres -f SQL/05_olap_queries/olap_queries.sql
-```
-
-### Run the Application
-
-```bash
+# 3 — Run the app
 pip install -r requirements.txt
 streamlit run main.py
 ```
 
-### Environment Variables
-
-Create a `.env` file in the project root. Check `app/config.py` for the exact database variable names.
+Create a `.env` from `.env.example`:
 
 ```env
-# Database (read-only role used by the app)
-DB_HOST=localhost
+DB_HOST=...            # Azure Flexible Server hostname
 DB_PORT=5432
 DB_NAME=finquery_dw_ai
 DB_USER=finquery_readonly
-DB_PASSWORD=your_password
+DB_PASSWORD=...
 
-# LLM providers
-GOOGLE_API_KEY=your_gemini_api_key
-GROQ_API_KEY=your_groq_api_key        # optional fallback provider
+GOOGLE_API_KEY=...     # Gemini
+GROQ_API_KEY=...       # optional fallback provider
 ```
 
----
-
-## Data Source
-
-Dataset: [CaixaBank Tech — 2024 AI Hackathon](https://www.kaggle.com/) (Kaggle)
-Five files: `transactions_data.csv`, `users_data.csv`, `cards_data.csv`, `mcc_codes.json`, `train_fraud_labels.json`
+SSL is required on all connections. The application role has `SELECT` only — the privileged credentials are used exclusively by the MOLAP refresh job.
 
 ---
 
-## License
+## Data source
 
-For portfolio and educational use. Dataset credit: CaixaBank Tech, 2024 AI Hackathon.
+[CaixaBank Tech — 2024 AI Hackathon](https://www.kaggle.com/) financial transactions dataset: ~13.5M transactions spanning 2010–2019, with customer demographics, card metadata, merchant category codes and fraud labels.
+
+Synthetic data. No real customer information is present.
+
+---
+
+<div align="center">
+
+**Built as a portfolio project.** Dataset credit: CaixaBank Tech, 2024 AI Hackathon.
+
+</div>
