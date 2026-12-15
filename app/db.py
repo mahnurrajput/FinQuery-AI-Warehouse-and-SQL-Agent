@@ -7,6 +7,7 @@ engine or connection directly — app.py and queries.py always
 go through these three.
 """
 
+from psycopg2.errors import QueryCanceled
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
@@ -16,6 +17,11 @@ from app.config import DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
 
 class DatabaseUnavailableError(Exception):
     """Raised when the database cannot be reached."""
+    pass
+
+
+class QueryTimeoutError(Exception):
+    """Raised when a query is cancelled by the role-level statement_timeout."""
     pass
 
 
@@ -51,7 +57,11 @@ def run_query(sql: str, params: dict | None = None):
             columns = result.keys()
             return [dict(zip(columns, row)) for row in result.fetchall()]
     except OperationalError as e:
-        raise DatabaseUnavailableError(f"Could not reach database: {e}") from e
+        # psycopg2 reports a statement_timeout cancellation as an OperationalError
+        # too; it is not a connectivity failure and must not be labelled as one.
+        if isinstance(e.orig, QueryCanceled):
+            raise QueryTimeoutError(str(e.orig).strip()) from e
+        raise DatabaseUnavailableError(f"Could not reach database: {e.orig}") from e
 
 
 def health_check() -> bool:
