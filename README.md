@@ -91,7 +91,7 @@ flowchart TD
     GEN -->|providers exhausted| GIVEUP[explain failure]
 
     VAL -->|rejected| RETRY{retry budget}
-    VAL -->|safe| EXEC{execute<br/>read-only · 15s cap}
+    VAL -->|safe| EXEC{execute<br/>read-only · 60s cap}
 
     EXEC -->|database error| RETRY
     EXEC -->|rows| VER{verify<br/>do these answer it?}
@@ -116,7 +116,7 @@ flowchart TD
 
 **Every node is load-bearing.** Remove the router and out-of-scope questions get confident hallucinations. Remove the explorer and column values must be hardcoded until they drift from the data. Remove the verifier and a query that runs but answers the wrong question is returned as correct.
 
-Three failure classes share **one retry budget of two**. `CANNOT_ANSWER`, provider exhaustion, and out-of-scope are terminal — they never burn a retry.
+Three failure classes share **one retry budget of two**. `CANNOT_ANSWER`, provider exhaustion, out-of-scope and statement timeouts are terminal — they never burn a retry.
 
 ---
 
@@ -126,7 +126,7 @@ Three failure classes share **one retry budget of two**. `CANNOT_ANSWER`, provid
 |:---|:---|:---|
 | **Warehouse** | Star schema, ETL, MOLAP cubes, indexing, partitioning, read-only role, Azure deployment | ✅ **Complete** |
 | **Stage 0 — Foundation** | Repo cleanup, `statement_timeout`, MOLAP volume thresholds, transactional refresh script, pinned dependencies | ✅ **Complete** |
-| **Stage 1 — Minimal agent** | Executor, formatter, reduced graph, Ask AI tab rewrite, containerised deploy | ⏳ Next |
+| **Stage 1 — Minimal agent** | Executor, formatter, reduced graph, Ask AI tab rewrite, containerised deploy | 🔧 **In progress** — agent working locally, deployment next |
 | **Stage 2 — Full agent + eval** | Router, schema explorer, verifier, LangSmith tracing, three-way ablation | ⏳ Planned |
 | **Stage 4 — Presentation** | Final docs, graph render, evaluation write-up | ⏳ Planned |
 
@@ -139,17 +139,19 @@ Three failure classes share **one retry budget of two**. `CANNOT_ANSWER`, provid
 | Config · engine · `run_query` · `health_check` | `app/config.py` `app/db.py` | ✅ |
 | Dashboard — 5 Plotly charts | `app/dashboard.py` `app/queries.py` | ✅ |
 | Schema context · rules · few-shot examples | `app/schema_context.py` | ✅ |
-| SQL generator (SQL / cannot-answer / error) | `app/sql_generator.py` | ✅ |
-| **SQL validator — sqlglot AST, 40 offline tests** | `app/sql_validator.py` | ✅ |
+| SQL generator — error-aware retry prompts | `app/agent/generator.py` | ✅ |
+| **SQL validator — sqlglot AST, 48 offline tests** | `app/agent/validator.py` | ✅ |
+| Column denylist on the validator | `app/agent/validator.py` | ✅ |
 | Multi-provider LLM failover + per-attempt logging | `app/llm_fallback.py` | ✅ |
-| Column denylist on the validator | — | ⏳ |
 | MOLAP refresh script | `scripts/refresh_molap.py` | ✅ |
-| Query executor · verifier · formatter · graph | `app/agent/` | ⏳ |
-| Router · schema-explorer tools | `app/agent/` | ⏳ |
+| Query executor — timeouts reported separately, never retried | `app/agent/executor.py` | ✅ |
+| Answer formatter — text + bar chart | `app/agent/formatter.py` | ✅ |
+| Agent graph — generate → validate → execute → format, shared retry budget | `app/agent/graph.py` | ✅ |
+| Ask AI tab wired to the agent | `app/ask_ai.py` | ✅ |
+| Table output for multi-row answers | `app/ask_ai.py` | ⏳ |
+| Router · schema-explorer tools · verifier | `app/agent/` | ⏳ |
 | LangSmith tracing · 30-question ablation | `scripts/run_eval.py` | ⏳ |
 | Docker · Container Apps · GitHub Actions | — | ⏳ |
-
-> **Ask AI tab** currently runs a placeholder chain that answers from the model's own knowledge and never touches the database. It is replaced wholesale in Stage 1.
 
 ---
 
@@ -212,14 +214,14 @@ Defence in depth, with the weakest assumption made explicit at every layer.
 | **1 — Parser** | Every query parsed to a sqlglot AST. Single statement, SELECT-only, no DDL/DML/admin/locking nodes anywhere in the tree. | ✅ |
 | **2 — Allowlist** | Tables must be schema-qualified to `dw_etl` or `molap`. No catalog prefixes, no table functions. | ✅ |
 | **3 — Function blocklist** | File access, sleep, process control, sequences and settings functions rejected. | ✅ |
-| **4 — Column denylist** | Addresses, coordinates, income, debt and credit scores unreachable, and absent from the model's schema context. | ⏳ |
+| **4 — Column denylist** | Addresses, coordinates, income, debt and credit scores unreachable, and absent from the model's schema context. | ✅ |
 | **5 — Row cap** | A `LIMIT` is enforced on every query and injected when missing. Maximum 1,000 rows. | ✅ |
-| **6 — Statement timeout** | 15-second cap at the database role level — SQLAlchemy has none of its own. | ✅ |
+| **6 — Statement timeout** | 60-second cap at the database role level — SQLAlchemy has none of its own. A timed-out query ends the request with a clear message instead of being retried. | ✅ |
 | **7 — Database role** | `finquery_readonly` holds `SELECT` and nothing else. Writes fail at the database even if every layer above were bypassed. | ✅ |
 
 **Fail-closed by design:** a query that cannot be parsed or confirmed safe is rejected, never passed through. The validated SQL is *regenerated from the inspected syntax tree*, so the query that gets checked is provably the query that runs.
 
-Backed by **40 offline validator tests** that need no model calls and no database connection — fast enough to gate every push once CI lands in Stage 1.
+Backed by **48 offline validator tests** that need no model calls and no database connection — fast enough to gate every push once CI lands in Stage 1.
 
 ---
 
@@ -290,9 +292,13 @@ FinQuery/
 │   ├── ask_ai.py           Ask AI tab
 │   ├── schema_context.py   Schema description + few-shot examples
 │   ├── llm_fallback.py     Multi-provider failover
-│   ├── sql_generator.py    Question → SQL
-│   ├── sql_validator.py    Parser-based safety checks
-│   └── agent/              LangGraph nodes  (Stage 1–2)
+│   └── agent/              LangGraph agent
+│       ├── state.py        Shared state passed between nodes
+│       ├── generator.py    Question → SQL
+│       ├── validator.py    Parser-based safety checks
+│       ├── executor.py     Runs validated SQL read-only
+│       ├── formatter.py    Rows → plain-English answer + chart
+│       └── graph.py        Wiring and retry policy
 │
 ├── scripts/                Connection check, validator tests, MOLAP refresh, eval
 ├── tests/eval/             30-question evaluation dataset
