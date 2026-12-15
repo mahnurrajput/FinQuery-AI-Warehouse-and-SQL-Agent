@@ -1,4 +1,7 @@
 -- Create read-only role
+-- IMPORTANT: 'readonly_password' below is a placeholder, not a real credential.
+-- Replace it with a strong generated password before running this against any
+-- real server. Never commit the real password to this file.
 CREATE ROLE finquery_readonly WITH LOGIN PASSWORD 'readonly_password';
 
 -- Grant connection
@@ -13,9 +16,21 @@ GRANT SELECT ON ALL TABLES IN SCHEMA dw_etl, molap TO finquery_readonly;
 -- Auto-grant SELECT on future tables
 ALTER DEFAULT PRIVILEGES IN SCHEMA dw_etl, molap GRANT SELECT ON TABLES TO finquery_readonly;
 
--- Verification:
--- Test: Connect as finquery_readonly (should work)
-SELECT COUNT(*) FROM dw_etl.fact_transactions;
+-- Hardening (Module 1.2): statement timeout and connection cap at the role level.
+-- SQLAlchemy has no statement timeout of its own, so this is the only backstop
+-- against a slow public query holding a connection open indefinitely.
+ALTER ROLE finquery_readonly SET statement_timeout = '15s';
+ALTER ROLE finquery_readonly CONNECTION LIMIT 5;
 
--- Test: Try to drop a table (should fail)
-DROP TABLE dw_etl.fact_transactions;
+-- ---------------------------------------------------------------------------
+-- Manual verification only — DO NOT run this block as part of an automated
+-- or admin-connected execution of this file. The DROP statement below only
+-- fails when connected AS finquery_readonly; connected as an admin role (e.g.
+-- the default psql -f invocation in the README) it succeeds and destroys the
+-- fact table. Left commented out intentionally. To verify manually:
+--   1. Connect to the database as finquery_readonly specifically.
+--   2. Uncomment and run the two lines below in that session only.
+--   3. The SELECT should succeed; the DROP should fail with a permission error.
+-- ---------------------------------------------------------------------------
+-- SELECT COUNT(*) FROM dw_etl.fact_transactions;
+-- DROP TABLE dw_etl.fact_transactions;
