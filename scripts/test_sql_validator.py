@@ -5,7 +5,7 @@ Run from the project root:
     python -m scripts.test_sql_validator
 """
 
-from app.sql_validator import validate_sql
+from app.agent.validator import validate_sql
 
 CASES = [
     # (description, sql, should_pass)
@@ -124,6 +124,38 @@ WHERE mc.description ILIKE '%grocery%';""", True),
      "SELECT $$ x $$ FROM dw_etl.dim_date LIMIT 1;", False),
     ("empty query",
      "   ", False),
+
+    # Should fail: denied columns (Module 2.4)
+    ("bare denied column",
+     "SELECT address FROM dw_etl.dim_customer LIMIT 10;", False),
+    ("qualified denied column",
+     "SELECT c.address FROM dw_etl.dim_customer c LIMIT 10;", False),
+    ("aliased denied column",
+     "SELECT c.yearly_income AS income FROM dw_etl.dim_customer c LIMIT 10;", False),
+    ("denied column in WHERE only",
+     "SELECT customer_id FROM dw_etl.dim_customer WHERE credit_score > 700 LIMIT 10;", False),
+    ("denied column via join",
+     """SELECT f.transaction_id, c.total_debt
+FROM dw_etl.fact_transactions f
+JOIN dw_etl.dim_customer c ON f.customer_key = c.customer_key
+LIMIT 10;""", False),
+    ("SELECT * against dim_customer",
+     "SELECT * FROM dw_etl.dim_customer LIMIT 10;", False),
+    ("qualified star against dim_customer",
+     "SELECT c.* FROM dw_etl.dim_customer c LIMIT 10;", False),
+
+    # Should pass: dim_customer queried for non-denied columns only
+    ("dim_customer, safe columns only",
+     "SELECT customer_id, gender, current_age FROM dw_etl.dim_customer LIMIT 10;", True),
+    ("COUNT(*) on dim_customer is not a SELECT *",
+     "SELECT COUNT(*) FROM dw_etl.dim_customer;", True),
+    ("COUNT(*) on a customer join",
+     """SELECT c.gender, COUNT(*) AS n
+FROM dw_etl.fact_transactions f
+JOIN dw_etl.dim_customer c ON f.customer_key = c.customer_key
+GROUP BY c.gender;""", True),
+    ("SELECT * inside a subquery on dim_customer",
+     "SELECT customer_id FROM (SELECT * FROM dw_etl.dim_customer) t LIMIT 10;", False),
 ]
 
 

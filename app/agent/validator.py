@@ -1,19 +1,22 @@
 """
-sql_validator.py — Module 2.3: safety checks before any SQL reaches the database.
+validator.py — Module 2.4: safety checks before any SQL reaches the database.
 
-Fails closed: if a query cannot be parsed or confirmed safe, it is rejected.
-The query is parsed with sqlglot (PostgreSQL dialect), so tables, CTEs and LIMIT
-are read from the syntax tree instead of from text patterns. The SQL returned on
-success is regenerated from that tree, so the query that is checked is the query
-that runs.
+Moved from app/sql_validator.py (Appendix B). Fails closed: if a query cannot
+be parsed or confirmed safe, it is rejected. The query is parsed with sqlglot
+(PostgreSQL dialect), so tables, columns, CTEs and LIMIT are read from the
+syntax tree instead of from text patterns. The SQL returned on success is
+regenerated from that tree, so the query that is checked is the query that
+runs.
 
 Checks:
 1. Exactly one statement, and it parses as PostgreSQL.
 2. Only SELECT (optionally with WITH) or UNION of SELECTs.
 3. No write, DDL, admin, or locking clause anywhere in the tree.
 4. Only dw_etl and molap tables, always schema-qualified, no catalog prefix.
-5. No blocked functions (file access, sleep, process control, sequences, settings).
-6. A top-level LIMIT is always present and no higher than MAX_ROWS.
+5. No denylisted columns anywhere in the tree (bare, qualified or aliased),
+   and no SELECT * against dw_etl.dim_customer.
+6. No blocked functions (file access, sleep, process control, sequences, settings).
+7. A top-level LIMIT is always present and no higher than MAX_ROWS.
 
 The database role is read-only too (create_readonly_role.sql).
 This validator is the first line of defence; the role is the second.
@@ -46,6 +49,14 @@ BLOCKED_FUNCTIONS = {
     "nextval", "setval",
 }
 
+# Module 2.4: customer PII the agent must never be able to return, whatever
+# alias or qualification the query uses. Matched on the bare column name, so
+# "c.address", "address", and "address AS a" are all caught the same way.
+DENIED_COLUMNS = {
+    "address", "latitude", "longitude",
+    "yearly_income", "total_debt", "credit_score",
+}
+
 # Characters and quoting styles the parser is not asked to handle
 _DOLLAR_QUOTE = re.compile(r"\$\w*\$")
 
@@ -75,6 +86,41 @@ def _check_tables(tree: exp.Expression) -> str | None:
             continue
         if table.db.lower() not in ALLOWED_SCHEMAS:
             return f"table '{full_name}' is not allowed; use dw_etl.* or molap.* tables"
+    return None
+
+
+def _check_denied_columns(tree: exp.Expression) -> str | None:
+    """Reject a denylisted column however it is written: bare, table-qualified,
+    or aliased in the output — the underlying Column node's name is the same
+    in every case."""
+    for col in tree.find_all(exp.Column):
+        name = (col.name or "").lower()
+        if name in DENIED_COLUMNS:
+            return f"column '{name}' is not allowed"
+    return None
+
+
+def _is_projection_star(expression: exp.Expression) -> bool:
+    """True for a selected `*` or `alias.*` — not for the `*` inside COUNT(*)."""
+    if isinstance(expression, exp.Star):
+        return True
+    return isinstance(expression, exp.Column) and isinstance(expression.this, exp.Star)
+
+
+def _check_customer_star(tree: exp.Expression) -> str | None:
+    """SELECT * (or alias.*) against dw_etl.dim_customer is blocked — it would
+    return every denylisted column on that table at once, bypassing the
+    column check above by never naming them. Only stars in a SELECT list
+    count; COUNT(*) returns no columns and stays allowed."""
+    touches_customer = any(
+        (table.db or "").lower() == "dw_etl" and (table.name or "").lower() == "dim_customer"
+        for table in tree.find_all(exp.Table)
+    )
+    if not touches_customer:
+        return None
+    for select in tree.find_all(exp.Select):
+        if any(_is_projection_star(e) for e in select.expressions):
+            return "SELECT * against dw_etl.dim_customer is not allowed; name the columns you need"
     return None
 
 
@@ -147,12 +193,20 @@ def validate_sql(raw_sql: str) -> ValidationResult:
     if reason:
         return _reject(reason)
 
-    # 5. Functions
+    # 5. Denied columns and dim_customer SELECT *
+    reason = _check_denied_columns(tree)
+    if reason:
+        return _reject(reason)
+    reason = _check_customer_star(tree)
+    if reason:
+        return _reject(reason)
+
+    # 6. Functions
     reason = _check_functions(tree)
     if reason:
         return _reject(reason)
 
-    # 6. LIMIT
+    # 7. LIMIT
     reason, tree = _check_limit(tree)
     if reason:
         return _reject(reason)

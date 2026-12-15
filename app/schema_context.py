@@ -46,14 +46,11 @@ Data covers calendar years 2010 to 2019 only.
   birth_year        INT
   birth_month       INT
   gender            TEXT
-  address           TEXT
-  latitude          NUMERIC
-  longitude         NUMERIC
   per_capita_income NUMERIC
-  yearly_income     NUMERIC
-  total_debt        NUMERIC
-  credit_score      INT
   num_credit_cards  INT
+  Columns not listed here (address, latitude, longitude, yearly_income, total_debt,
+  credit_score) exist on this table but are never returned by this system. Do not
+  reference them even if asked directly; the query will be rejected before it runs.
 
 === dw_etl.dim_card (one row per card) ===
   card_key              BIGINT   primary key
