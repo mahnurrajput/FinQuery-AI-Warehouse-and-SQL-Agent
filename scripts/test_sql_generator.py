@@ -8,7 +8,7 @@ Run from the project root:
 
 import time
 
-from app.sql_generator import generate_sql
+from app.agent.generator import generate_sql
 
 QUESTIONS = [
     "What is the total number of transactions?",
