@@ -1,0 +1,53 @@
+# Keep the build context small and keep secrets out of the image.
+
+# Secrets — never copied in; env vars are injected at runtime by Container Apps.
+.env
+.streamlit/secrets.toml
+
+# VCS and local tooling
+.git/
+.github/
+.gitignore
+.vscode/
+.idea/
+*.code-workspace
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+venv/
+.venv/
+env/
+ENV/
+
+# Internal docs and planning (README is the only shipped doc)
+docs/
+
+# Data and database artifacts — the warehouse lives in Azure, not the image
+SQL/data_raw/
+SQL/backup/
+SQL/comparisons/
+*.backup
+*.dump
+*.sqlite
+*.sqlite3
+*.db
+*.csv
+
+# Logs and temp files
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Docker itself
+Dockerfile
+.dockerignore
