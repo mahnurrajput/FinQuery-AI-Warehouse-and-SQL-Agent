@@ -14,9 +14,11 @@ could not run this file even if pointed at it.
 Run manually:
     python scripts/refresh_molap.py
 
-Intended to also run on a schedule (see .github/workflows/refresh-molap.yml,
-Layer 4) against the full ~13.5M-row deployed fact table — expect this to
-take minutes, not seconds, and size any scheduled job's timeout accordingly.
+Intended to also run on a schedule, as an Azure Container Apps Job from the
+application's own image (Layer 4, Module 4.4d), against the full ~13.5M-row
+deployed fact table — expect this to take minutes, not seconds, and size the
+job's timeout accordingly. It does not run on a GitHub Actions runner: the
+database firewall admits Azure services only.
 
 Exits 0 on success, 1 on any failure (connection, SQL error, or missing
 privileged credentials) — a scheduled job should treat a non-zero exit as
@@ -28,13 +30,12 @@ from pathlib import Path
 
 import psycopg2
 
-from app.config import (
-    DB_HOST,
-    DB_PORT,
-    DB_NAME,
-    MOLAP_REFRESH_DB_USER,
-    MOLAP_REFRESH_DB_PASSWORD,
-)
+from app.errors import ConfigError
+
+# app.refresh_config validates at import and raises ConfigError. It is imported
+# inside main() so a missing variable is reported as a logged message and exit
+# code 1, matching this script's contract, rather than as a traceback from the
+# module header before any logging exists.
 
 SQL_FILE = Path(__file__).resolve().parent.parent / "SQL" / "03_molap" / "molap_tables.sql"
 
@@ -52,9 +53,17 @@ def _log(msg: str) -> None:
 
 
 def main() -> int:
-    if not MOLAP_REFRESH_DB_USER or not MOLAP_REFRESH_DB_PASSWORD:
+    try:
+        from app.refresh_config import (
+            DB_HOST,
+            DB_PORT,
+            DB_NAME,
+            MOLAP_REFRESH_DB_USER,
+            MOLAP_REFRESH_DB_PASSWORD,
+        )
+    except ConfigError as exc:
+        _log(f"ERROR: {exc}")
         _log(
-            "ERROR: MOLAP_REFRESH_DB_USER / MOLAP_REFRESH_DB_PASSWORD are not set. "
             "This script requires the privileged credentials — the read-only "
             "app role cannot write these tables."
         )
