@@ -26,6 +26,14 @@ from app.agent import generator, validator, executor, formatter
 
 MAX_RETRIES = 2
 
+# Shown when the daily call cap stops a request. Deliberately plain: this is a
+# usage limit the app sets for itself, not a fault the user can act on, so it
+# names no exception class and no internal counter.
+_QUOTA_MESSAGE = (
+    "Daily AI usage limit reached. The dashboard still works; "
+    "please try asking again tomorrow."
+)
+
 
 # --- Nodes -------------------------------------------------------------
 
@@ -45,7 +53,11 @@ def _generate(state: AgentState) -> dict:
             "cannot_answer": None,
             "error": result.error,
             "error_kind": None,
-            "terminal_reason": f"The AI model could not be reached: {result.error}",
+            "terminal_reason": (
+                _QUOTA_MESSAGE
+                if result.quota_exceeded
+                else f"The AI model could not be reached: {result.error}"
+            ),
         }
 
     if result.cannot_answer:
@@ -124,7 +136,10 @@ def _refuse(state: AgentState) -> dict:
 
 
 def _giveup(state: AgentState) -> dict:
-    if state.get("error_kind") == "timeout":
+    # A timeout and a usage-cap stop are both already complete statements. The
+    # "I couldn't answer that after trying" preamble describes repeated failed
+    # attempts, which is misleading when no attempt was made.
+    if state.get("error_kind") == "timeout" or state.get("terminal_reason") == _QUOTA_MESSAGE:
         reason = state["terminal_reason"]
         return {"answer": reason, "chart": None, "terminal_reason": reason}
 

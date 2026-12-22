@@ -20,6 +20,7 @@ from typing import Literal
 
 from langchain_core.prompts import PromptTemplate
 
+from app.errors import LLMQuotaExceededError
 from app.llm_fallback import invoke_with_fallback
 from app.schema_context import SCHEMA_CONTEXT, RULES, format_examples
 
@@ -55,6 +56,7 @@ class SQLResult:
     cannot_answer: str | None  # the reason, when the model said it cannot answer
     raw: str                   # the model's unedited output, for debugging
     error: str | None = None   # set when every model call failed (no output at all)
+    quota_exceeded: bool = False  # the daily call cap stopped the request, not a provider fault
 
 
 # Helpers
@@ -144,6 +146,17 @@ def generate_sql(
             },
             status_placeholder=status_placeholder,
         )
+    except LLMQuotaExceededError as exc:
+        # Not a provider fault: the app stopped itself. Flagged separately so
+        # the UI can say so plainly instead of reporting a model failure.
+        return SQLResult(
+            sql=None,
+            cannot_answer=None,
+            raw="",
+            error=_short_error(exc),
+            quota_exceeded=True,
+        )
+
     except Exception as exc:
         # invoke_with_fallback already logged each failed attempt.
         # Return the failure instead of crashing the caller.
