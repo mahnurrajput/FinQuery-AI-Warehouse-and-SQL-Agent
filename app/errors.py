@@ -17,3 +17,20 @@ class ConfigError(RuntimeError):
         names = ", ".join(self.missing)
         plural = "s" if len(self.missing) != 1 else ""
         super().__init__(f"Missing required environment variable{plural}: {names}")
+
+
+class LLMQuotaExceededError(RuntimeError):
+    """Raised when the global daily LLM call cap is reached.
+
+    Callers treat this like any other provider failure: the agent's generator
+    catches it and the graph ends in `giveup` with a terminal reason, so the UI
+    shows a message rather than a traceback.
+    """
+
+    def __init__(self, used: int, cap: int) -> None:
+        self.used = used
+        self.cap = cap
+        super().__init__(
+            f"Daily LLM call cap reached: {used}/{cap} calls used today. "
+            "This limit protects the free-tier quota; it resets at 00:00 UTC."
+        )

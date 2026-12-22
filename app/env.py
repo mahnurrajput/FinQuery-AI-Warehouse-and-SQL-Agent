@@ -51,6 +51,22 @@ class EnvReader:
         """Return the variable's value, or None. Never affects validation."""
         return os.getenv(key)
 
+    def optional_int(self, key: str, default: int | None = None) -> int | None:
+        """Return the variable parsed as an int, or default when unset.
+
+        A value that is present but not a number is a configuration mistake, not
+        an absent setting, so it is reported through the same ConfigError path
+        rather than being silently ignored.
+        """
+        raw = os.getenv(key)
+        if raw is None or raw.strip() == "":
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            self._missing.append(f"{key} (must be a whole number, got {raw!r})")
+            return default
+
     def validate(self) -> None:
         """Raise ConfigError once if any required variable was missing."""
         if self._missing:

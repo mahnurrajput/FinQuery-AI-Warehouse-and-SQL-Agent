@@ -6,16 +6,22 @@ rate-limited or unavailable, it falls through to the next. Each attempt logs one
 short line; full tracebacks are off unless SHOW_TRACEBACKS is True.
 """
 
+import json
 import logging
 import sys
+import tempfile
+import threading
 import time
 import warnings
+from datetime import datetime, timezone
+from pathlib import Path
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from langchain_core.prompts import PromptTemplate
 
-from app.config import GOOGLE_API_KEY, GROQ_API_KEY
+from app.config import DAILY_LLM_CALL_CAP, GOOGLE_API_KEY, GROQ_API_KEY
+from app.errors import LLMQuotaExceededError
 
 
 # Debug settings
@@ -37,16 +43,21 @@ if not logger.handlers:
 
 
 # Models
-# (provider, model) pairs, tried in this order.
-# gemini-2.5-flash is first: it was the fastest reliable model in testing while its quota lasts.
-# Groq is second, so it answers when Gemini is slow or over its daily quota.
+# (provider, model) pairs, tried in this order. Trimmed to three in Module 4.5:
+# six models at a 25s per-attempt timeout gave a 150-second worst case, which is
+# far longer than any user waits and longer than the agent's own retry loop can
+# afford when it repeats this call.
+#
+# gemini-2.5-flash is first: the fastest reliable model in testing.
+# Groq is second so a Gemini-wide outage or daily-quota exhaustion is survivable
+#   — a second entry from the same provider would fail for the same reason.
+# gemini-3.5-flash is third, covering a fault specific to the first model.
+#
+# All three IDs verified against the live ListModels API on 2026-12-23.
 MODEL_FALLBACK_ORDER = [
     ("gemini", "gemini-2.5-flash"),
     ("groq", "openai/gpt-oss-120b"),
     ("gemini", "gemini-3.5-flash"),
-    ("gemini", "gemini-3.5-flash-lite"),
-    ("gemini", "gemini-3.1-flash-lite"),
-    ("gemini", "gemini-3.8-flash"),
 ]
 
 # Gemini models that ignore the temperature setting. Passing it only creates library warnings.
@@ -58,20 +69,80 @@ _SLOW_RESPONSE_THRESHOLD_SECONDS = 60
 _REQUEST_TIMEOUT_SECONDS = 25
 _MAX_OUTPUT_TOKENS = 2048
 
+# Total wall-clock budget for one invoke_with_fallback call, across every
+# attempt. Without it the chain's worst case is the sum of the per-attempt
+# timeouts, which the per-attempt value alone cannot bound.
+_TOTAL_DEADLINE_SECONDS = 40
+
+# Below this much remaining budget, starting another attempt is pointless: it
+# would be cut off mid-flight and waste a provider call.
+_MIN_ATTEMPT_SECONDS = 5
+
+
+# Daily call cap (Module 4.5)
+# Counted per provider attempt, not per question, because each attempt is one
+# call against a free-tier quota.
+#
+# Scope and its limit, stated plainly: the count lives in a file in the
+# container's temp directory, so it is shared by every browser session in that
+# container and survives a page reload — which session state does not. It does
+# NOT survive the container being replaced, and with scale-to-zero that happens
+# whenever the app goes idle. It is a guard against a runaway loop inside one
+# running instance, not an accounting system. A true global counter needs
+# durable storage, and the app's database role is read-only by design (3.2).
+_USAGE_FILE = Path(tempfile.gettempdir()) / "finquery_llm_usage.json"
+_usage_lock = threading.Lock()
+
+
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _read_usage() -> int:
+    """Calls used today. Any unreadable or stale file counts as zero."""
+    try:
+        data = json.loads(_USAGE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if data.get("date") != _utc_today():
+        return 0
+    try:
+        return int(data.get("count", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _reserve_call() -> None:
+    """Count one provider call, or raise LLMQuotaExceededError if the cap is reached."""
+    if DAILY_LLM_CALL_CAP is None:
+        return
+    with _usage_lock:
+        used = _read_usage()
+        if used >= DAILY_LLM_CALL_CAP:
+            raise LLMQuotaExceededError(used, DAILY_LLM_CALL_CAP)
+        try:
+            _USAGE_FILE.write_text(
+                json.dumps({"date": _utc_today(), "count": used + 1}), encoding="utf-8"
+            )
+        except OSError as exc:
+            # Never block a request because the counter could not be written;
+            # log it so a permanently unwritable path is visible.
+            logger.warning("could not record LLM call count: %s", _describe(exc))
+
 
 # Helpers
 def _label(provider: str, model_name: str) -> str:
     return f"{provider}:{model_name}"
 
 
-def _build_llm(provider: str, model_name: str):
+def _build_llm(provider: str, model_name: str, timeout: float):
     if provider == "gemini":
         sampling = {} if model_name in _FIXED_SAMPLING_MODELS else {"temperature": 0.3}
         return ChatGoogleGenerativeAI(
             model=model_name,
             google_api_key=GOOGLE_API_KEY,
             max_output_tokens=_MAX_OUTPUT_TOKENS,
-            timeout=_REQUEST_TIMEOUT_SECONDS,
+            timeout=timeout,
             max_retries=0,  # no hidden retries: failures reach this code and the fallback
             **sampling,
         )
@@ -83,15 +154,15 @@ def _build_llm(provider: str, model_name: str):
             api_key=GROQ_API_KEY,
             temperature=0.3,
             max_tokens=_MAX_OUTPUT_TOKENS,
-            timeout=_REQUEST_TIMEOUT_SECONDS,
+            timeout=timeout,
             max_retries=0,
         )
     raise ValueError(f"unknown provider: {provider}")
 
 
-def _build_chain(provider: str, model_name: str, prompt: PromptTemplate):
+def _build_chain(provider: str, model_name: str, prompt: PromptTemplate, timeout: float):
     # No output parser: we need the full message for finish_reason and usage.
-    return prompt | _build_llm(provider, model_name)
+    return prompt | _build_llm(provider, model_name, timeout)
 
 
 def _short(text: str) -> str:
@@ -160,9 +231,26 @@ def invoke_with_fallback(prompt: PromptTemplate, inputs: dict, status_placeholde
                 "right now. Still working on it..."
             )
 
+        # Total deadline across all attempts. The per-attempt timeout alone
+        # cannot bound the chain: its worst case is the sum of the attempts.
+        remaining = _TOTAL_DEADLINE_SECONDS - (time.time() - start_time)
+        if remaining < _MIN_ATTEMPT_SECONDS:
+            logger.warning(
+                "deadline reached after %.2fs (%ds budget): skipping %s and any model after it",
+                time.time() - start_time, _TOTAL_DEADLINE_SECONDS, label,
+            )
+            break
+        attempt_timeout = min(_REQUEST_TIMEOUT_SECONDS, remaining)
+
+        # Count this call against the daily cap before making it. Raised here,
+        # outside the try below, so an exhausted quota ends the request instead
+        # of being mistaken for a provider failure and retried on the next model.
+        _reserve_call()
+
         logger.info(
-            "[%d/%d] Trying %s | timeout=%ss",
-            attempt, total, label, _REQUEST_TIMEOUT_SECONDS,
+            "[%d/%d] Trying %s | timeout=%.1fs | %.1fs of %ds budget left",
+            attempt, total, label, attempt_timeout,
+            remaining, _TOTAL_DEADLINE_SECONDS,
         )
         attempt_start = time.time()
         caught = []  # warnings raised by the library during this attempt
@@ -170,7 +258,9 @@ def invoke_with_fallback(prompt: PromptTemplate, inputs: dict, status_placeholde
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                message = _build_chain(provider, model_name, prompt).invoke(inputs)
+                message = _build_chain(
+                    provider, model_name, prompt, attempt_timeout
+                ).invoke(inputs)
 
             text = _extract_text(message.content)
             _log_success(label, time.time() - attempt_start, message, len(text))
