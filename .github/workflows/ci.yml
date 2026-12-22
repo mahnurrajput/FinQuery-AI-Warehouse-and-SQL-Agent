@@ -14,8 +14,18 @@ name: CI
 on:
   push:
     branches: [main]
+    # A documentation-only push changes nothing the image runs, so it should not
+    # rebuild and redeploy. workflow_dispatch stays available to force a run.
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
   workflow_dispatch:
 
 jobs:
