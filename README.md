@@ -126,7 +126,7 @@ Three failure classes share **one retry budget of two**. `CANNOT_ANSWER`, provid
 |:---|:---|:---|
 | **Warehouse** | Star schema, ETL, MOLAP cubes, indexing, partitioning, read-only role, Azure deployment | ✅ **Complete** |
 | **Stage 0 — Foundation** | Repo cleanup, `statement_timeout`, MOLAP volume thresholds, transactional refresh script, pinned dependencies | ✅ **Complete** |
-| **Stage 1 — Minimal agent** | Executor, formatter, reduced graph, Ask AI tab rewrite, containerised deploy | 🔧 **In progress** — agent working locally, deployment next |
+| **Stage 1 — Minimal agent** | Executor, formatter, reduced graph, Ask AI tab rewrite, containerised deploy, CI/CD, cost controls | ✅ **Complete** — live on Azure Container Apps |
 | **Stage 2 — Full agent + eval** | Router, schema explorer, verifier, LangSmith tracing, three-way ablation | ⏳ Planned |
 | **Stage 4 — Presentation** | Final docs, graph render, evaluation write-up | ⏳ Planned |
 
@@ -140,7 +140,7 @@ Three failure classes share **one retry budget of two**. `CANNOT_ANSWER`, provid
 | Dashboard — 5 Plotly charts | `app/dashboard.py` `app/queries.py` | ✅ |
 | Schema context · rules · few-shot examples | `app/schema_context.py` | ✅ |
 | SQL generator — error-aware retry prompts | `app/agent/generator.py` | ✅ |
-| **SQL validator — sqlglot AST, 48 offline tests** | `app/agent/validator.py` | ✅ |
+| **SQL validator — sqlglot AST, 51 offline tests** | `app/agent/validator.py` | ✅ |
 | Column denylist on the validator | `app/agent/validator.py` | ✅ |
 | Multi-provider LLM failover + per-attempt logging | `app/llm_fallback.py` | ✅ |
 | MOLAP refresh script | `scripts/refresh_molap.py` | ✅ |
@@ -151,7 +151,10 @@ Three failure classes share **one retry budget of two**. `CANNOT_ANSWER`, provid
 | Table output for multi-row answers | `app/ask_ai.py` | ⏳ |
 | Router · schema-explorer tools · verifier | `app/agent/` | ⏳ |
 | LangSmith tracing · 30-question ablation | `scripts/run_eval.py` | ⏳ |
-| Docker · Container Apps · GitHub Actions | — | ⏳ |
+| Container image · Azure Container Apps · CI/CD pipeline | `Dockerfile` `.github/workflows/ci.yml` | ✅ |
+| Scheduled MOLAP refresh job (Azure Container Apps Job) | `scripts/refresh_molap.py` | ✅ |
+| Per-component config validation — app vs. privileged job | `app/env.py` `app/refresh_config.py` | ✅ |
+| Cost controls — daily call cap, bounded fallback chain | `app/llm_fallback.py` | ✅ |
 
 ---
 
@@ -221,7 +224,7 @@ Defence in depth, with the weakest assumption made explicit at every layer.
 
 **Fail-closed by design:** a query that cannot be parsed or confirmed safe is rejected, never passed through. The validated SQL is *regenerated from the inspected syntax tree*, so the query that gets checked is provably the query that runs.
 
-Backed by **48 offline validator tests** that need no model calls and no database connection — fast enough to gate every push once CI lands in Stage 1.
+Backed by **51 offline validator tests** that need no model calls and no database connection — fast enough that they gate every push in CI.
 
 ---
 
@@ -256,7 +259,7 @@ The dataset deliberately includes 5 out-of-scope questions that **must** be refu
 | **Validation** | sqlglot AST inspection + read-only database role |
 | **Observability** | LangSmith — tracing, datasets, evaluators |
 | **UI** | Streamlit · Plotly |
-| **Deployment** | Docker · Azure Container Apps · GitHub Actions |
+| **Deployment** | Docker image built in GitHub Actions · published to Docker Hub · Azure Container Apps (scale-to-zero) |
 
 ### Deliberately not included
 
@@ -286,7 +289,10 @@ FinQuery/
 │
 ├── app/
 │   ├── app.py              Thin orchestration — sidebar + tabs
-│   ├── config.py db.py     Env loading, engine, query execution
+│   ├── config.py           App env vars — read-only role + LLM keys
+│   ├── env.py errors.py    Shared env loading/validation, ConfigError
+│   ├── refresh_config.py   Privileged env vars — refresh job only
+│   ├── db.py               Engine, query execution
 │   ├── queries.py          Named MOLAP reads
 │   ├── dashboard.py        Dashboard tab — 5 Plotly charts
 │   ├── ask_ai.py           Ask AI tab
@@ -302,6 +308,8 @@ FinQuery/
 │
 ├── scripts/                Connection check, validator tests, MOLAP refresh, eval
 ├── tests/eval/             30-question evaluation dataset
+├── .github/workflows/      CI — lint, test, build image, deploy
+├── Dockerfile              Container image (built in CI, never locally)
 └── main.py                 Streamlit entrypoint
 ```
 
@@ -339,6 +347,11 @@ DB_PASSWORD=...
 
 GOOGLE_API_KEY=...     # Gemini
 GROQ_API_KEY=...       # optional fallback provider
+
+MOLAP_REFRESH_DB_USER=...      # privileged role — MOLAP refresh only
+MOLAP_REFRESH_DB_PASSWORD=...  # never used by the application
+
+DAILY_LLM_CALL_CAP=200         # optional — provider calls per UTC day
 ```
 
 SSL is required on all connections. The application role has `SELECT` only — the privileged credentials are used exclusively by the MOLAP refresh job.
