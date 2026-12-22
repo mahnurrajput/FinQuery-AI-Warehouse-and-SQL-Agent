@@ -5,19 +5,29 @@ Loads and validates all environment variables once at import time.
 No other module should call os.getenv() directly — everything
 flows through this file so there's a single source of truth and
 a single point of failure if a variable is missing.
+
+Validation collects every missing name and raises ConfigError once, so a
+misconfigured deployment reports all of its problems in a single pass instead
+of revealing them one restart at a time. main.py catches it and renders a
+configuration page; see app/errors.py for why the class lives there.
 """
 
 import os
 from dotenv import load_dotenv
 
+from app.errors import ConfigError
+
 load_dotenv()
+
+_missing: list[str] = []
 
 
 def _require(key: str) -> str:
-    """Fetch a required env var or fail fast with a clear error."""
+    """Record a required env var as missing, rather than failing on the first one."""
     value = os.getenv(key)
     if not value:
-        raise RuntimeError(f"Missing required environment variable: {key}")
+        _missing.append(key)
+        return ""
     return value
 
 
@@ -36,3 +46,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 # --- Privileged connection (MOLAP refresh only — used only by scripts/refresh_molap.py) ---
 MOLAP_REFRESH_DB_USER = os.getenv("MOLAP_REFRESH_DB_USER")
 MOLAP_REFRESH_DB_PASSWORD = os.getenv("MOLAP_REFRESH_DB_PASSWORD")
+
+# --- Single point of failure: report every missing name at once ---
+if _missing:
+    raise ConfigError(_missing)
